@@ -72,6 +72,7 @@ on:
       - "tests/incus-target.sh"
       - "tests/incus-network-candidates.sh"
       - "tests/incus-early-base-settings.sh"
+      - "tests/nixos-host.sh"
       - "tests/incus-vm-image-check.sh"
       - "tests/incus-base-packages.sh"
       - "tests/incus-network-wait.sh"
@@ -176,6 +177,7 @@ on:
       - "tests/incus-target.sh"
       - "tests/incus-network-candidates.sh"
       - "tests/incus-early-base-settings.sh"
+      - "tests/nixos-host.sh"
       - "tests/incus-vm-image-check.sh"
       - "tests/incus-base-packages.sh"
       - "tests/incus-network-wait.sh"
@@ -387,6 +389,8 @@ jobs:
 
       - name: Incus base package tests
         run: bash tests/incus-base-packages.sh
+      - name: NixOS host (no apt-get) and unset var_os tests
+        run: bash tests/nixos-host.sh
 
       - name: Incus network wait tests
         run: bash tests/incus-network-wait.sh

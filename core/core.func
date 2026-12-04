@@ -1677,14 +1677,136 @@ header_info() {
 # - Required for clear_line() and terminal width detection
 # ------------------------------------------------------------------------------
 ensure_tput() {
-  if ! command -v tput >/dev/null 2>&1; then
-    if grep -qi 'alpine' /etc/os-release; then
-      apk add --no-cache ncurses >/dev/null 2>&1
-    elif command -v apt-get >/dev/null 2>&1; then
-      apt-get update -qq >/dev/null 2>&1 || true
-      apt-get install -y -qq ncurses-bin >/dev/null 2>&1
+  command -v tput >/dev/null 2>&1 && return 0
+  _cs_host_pkg_install tput apt=ncurses-bin apk=ncurses dnf=ncurses zypper=ncurses-utils pacman=ncurses nix=ncurses >/dev/null 2>&1 || true
+}
+
+# ------------------------------------------------------------------------------
+# _cs_host_is_nixos()
+#
+# - True on a NixOS host. NixOS has no apt-get, no FHS /usr/bin, and installs
+#   packages declaratively; host tools come from the Nix store instead.
+# ------------------------------------------------------------------------------
+_cs_host_is_nixos() {
+  [[ -e /etc/NIXOS ]] && return 0
+  [[ -r /etc/os-release ]] && [[ "$(. /etc/os-release 2>/dev/null && echo "${ID:-}")" == "nixos" ]]
+}
+
+# ------------------------------------------------------------------------------
+# _cs_host_nix_build <nixpkgs attribute>
+#
+# - Builds a nixpkgs attribute without root and prints its store path, kept as
+#   a GC root under the state directory so the next run reuses it.
+# - Tries the flake CLI first (nixpkgs from the flake registry), then the
+#   classic nix-build against <nixpkgs> on NIX_PATH.
+# ------------------------------------------------------------------------------
+_cs_host_nix_build() {
+  local attr="$1" base dir link
+  if declare -f community_scripts_dir >/dev/null 2>&1; then
+    base="$(community_scripts_dir 2>/dev/null)"
+  fi
+  [[ -n "${base:-}" ]] || base="${XDG_CONFIG_HOME:-${HOME:-/tmp}/.config}/community-scripts"
+  dir="${base}/nix"
+  if ! mkdir -p "$dir" 2>/dev/null || [[ ! -w "$dir" ]]; then
+    dir="${TMPDIR:-/tmp}/community-scripts-nix-$(id -u)"
+    mkdir -p "$dir" 2>/dev/null || return 1
+  fi
+  link="${dir}/${attr}"
+
+  if [[ ! -e "$link" ]]; then
+    if command -v nix >/dev/null 2>&1; then
+      nix --extra-experimental-features 'nix-command flakes' \
+        build --out-link "$link" "nixpkgs#${attr}" >/dev/null 2>&1 || true
+    fi
+    if [[ ! -e "$link" ]] && command -v nix-build >/dev/null 2>&1; then
+      nix-build '<nixpkgs>' -A "$attr" --out-link "$link" >/dev/null 2>&1 || true
     fi
   fi
+  [[ -e "$link" ]] || return 1
+  printf '%s\n' "$link"
+}
+
+# ------------------------------------------------------------------------------
+# _cs_host_nix_provide <command> <nixpkgs attribute>
+#
+# - Puts <command> on PATH from nixpkgs without root and without touching the
+#   system profile (see _cs_host_nix_build).
+# ------------------------------------------------------------------------------
+_cs_host_nix_provide() {
+  local cmd="$1" attr="$2" link
+  link="$(_cs_host_nix_build "$attr")" || return 1
+  [[ -x "${link}/bin/${cmd}" ]] || return 1
+
+  case ":${PATH}:" in
+  *":${link}/bin:"*) ;;
+  *) export PATH="${link}/bin:${PATH}" ;;
+  esac
+  hash -r 2>/dev/null || true
+  command -v "$cmd" >/dev/null 2>&1
+}
+
+# ------------------------------------------------------------------------------
+# _cs_host_pkg_install <command> [pm=package ...]
+#
+# - Makes a host-side tool available, whatever the host's package manager is.
+#   Proxmox VE is Debian; an Incus host may be anything, NixOS included.
+# - Package names per manager: apt= apk= dnf= zypper= pacman= nix= (nixpkgs
+#   attribute). A manager without an entry is skipped.
+# - Package managers other than Nix need root (or passwordless sudo).
+# - Returns 0 once <command> resolves, 1 otherwise. Never exits.
+# ------------------------------------------------------------------------------
+_cs_host_pkg_install() {
+  local cmd="$1" spec pm pkg sudo=""
+  shift
+  command -v "$cmd" >/dev/null 2>&1 && return 0
+
+  declare -A want=()
+  for spec in "$@"; do want["${spec%%=*}"]="${spec#*=}"; done
+
+  if _cs_host_is_nixos || { ! command -v apt-get >/dev/null 2>&1 && command -v nix >/dev/null 2>&1; }; then
+    [[ -n "${want[nix]:-}" ]] && _cs_host_nix_provide "$cmd" "${want[nix]}" && return 0
+    return 1
+  fi
+
+  if [[ "$(id -u)" -ne 0 ]]; then
+    command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null && sudo="sudo -n"
+    [[ -n "$sudo" ]] || return 1
+  fi
+
+  for pm in apt-get apk dnf zypper pacman; do
+    command -v "$pm" >/dev/null 2>&1 || continue
+    case "$pm" in
+    apt-get)
+      pkg="${want[apt]:-}"
+      [[ -n "$pkg" ]] || return 1
+      if [[ -z "$sudo" ]] && declare -f apt_update_safe >/dev/null 2>&1; then
+        apt_update_safe
+      else
+        $sudo apt-get update -qq >/dev/null 2>&1 || true
+      fi
+      $sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$pkg" >/dev/null 2>&1 || return 1
+      ;;
+    apk)
+      pkg="${want[apk]:-}"
+      [[ -n "$pkg" ]] && $sudo apk add --no-cache "$pkg" >/dev/null 2>&1 || return 1
+      ;;
+    dnf)
+      pkg="${want[dnf]:-}"
+      [[ -n "$pkg" ]] && $sudo dnf install -y "$pkg" >/dev/null 2>&1 || return 1
+      ;;
+    zypper)
+      pkg="${want[zypper]:-}"
+      [[ -n "$pkg" ]] && $sudo zypper -n install "$pkg" >/dev/null 2>&1 || return 1
+      ;;
+    pacman)
+      pkg="${want[pacman]:-}"
+      [[ -n "$pkg" ]] && $sudo pacman -S --noconfirm --needed "$pkg" >/dev/null 2>&1 || return 1
+      ;;
+    esac
+    break
+  done
+  hash -r 2>/dev/null || true
+  command -v "$cmd" >/dev/null 2>&1
 }
 
 # ------------------------------------------------------------------------------
@@ -2813,12 +2935,18 @@ ensure_whiptail() {
   command -v whiptail >/dev/null 2>&1 && return 0
 
   msg_info "Installing whiptail"
-  apt_update_safe
-  $STD apt-get install -y whiptail || {
-    msg_error "Failed to install whiptail"
-    exit 100
-  }
-  msg_ok "Installed whiptail"
+  if _cs_host_pkg_install whiptail apt=whiptail apk=newt dnf=newt zypper=newt pacman=libnewt nix=newt; then
+    msg_ok "Installed whiptail"
+    return 0
+  fi
+  msg_error "Failed to install whiptail"
+  if _cs_host_is_nixos; then
+    echo -e "${TAB}${INFO} On NixOS add it to the system: ${YW}environment.systemPackages = [ pkgs.newt ];${CL}"
+    echo -e "${TAB}${INFO} or for one shell: ${YW}nix shell nixpkgs#newt${CL}"
+  else
+    echo -e "${TAB}${INFO} Install whiptail (Debian/Ubuntu) or newt (other distributions) and run again."
+  fi
+  exit 100
 }
 
 # ------------------------------------------------------------------------------

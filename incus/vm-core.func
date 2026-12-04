@@ -264,9 +264,14 @@ vm_check_dialog_env() {
   local cols rows
   local need_rows=18 need_cols=60
 
-  if ! command -v whiptail >/dev/null 2>&1; then
+  if ! command -v whiptail >/dev/null 2>&1 &&
+    ! _cs_host_pkg_install whiptail apt=whiptail apk=newt dnf=newt zypper=newt pacman=libnewt nix=newt; then
     msg_error "whiptail is not installed, so the settings wizard cannot run"
-    msg_error "Install it with your package manager (Debian/Ubuntu: apt-get install -y whiptail)"
+    if _cs_host_is_nixos; then
+      msg_error "Add it to the system (environment.systemPackages = [ pkgs.newt ];) or run inside: nix shell nixpkgs#newt"
+    else
+      msg_error "Install it with your package manager (Debian/Ubuntu: apt-get install -y whiptail; others: newt)"
+    fi
     exit 1
   fi
 
@@ -1472,9 +1477,42 @@ vm_fetch_image() {
   return 0
 }
 
+# qemu-img converts images and makes the disk virt-resize writes into, and
+# libguestfs runs it itself. Incus ships its own qemu, which is not on PATH.
+vm_ensure_qemu_img() {
+  command -v qemu-img >/dev/null 2>&1 && return 0
+  _cs_host_pkg_install qemu-img apt=qemu-utils apk=qemu-img dnf=qemu-img zypper=qemu-tools pacman=qemu-img nix=qemu_kvm
+}
+
+# NixOS: guestfs-tools carries virt-customize/virt-resize/virt-filesystems, but
+# libguestfs also needs qemu on PATH and its prebuilt appliance in
+# LIBGUESTFS_PATH. All three are built from nixpkgs into the state directory.
+_vm_nix_libguestfs() {
+  local appliance
+  vm_ensure_qemu_img || return 1
+  command -v virt-customize >/dev/null 2>&1 || _cs_host_nix_provide virt-customize guestfs-tools || return 1
+  if [[ -z "${LIBGUESTFS_PATH:-}" ]]; then
+    appliance="$(_cs_host_nix_build libguestfs-appliance)" || return 1
+    export LIBGUESTFS_PATH="$appliance"
+  fi
+  return 0
+}
+
 # apt-get is not a given here: the Proxmox counterpart can assume Debian,
 # an Incus host can be anything.
 vm_ensure_virt_customize() {
+  if _cs_host_is_nixos; then
+    command -v virt-customize >/dev/null 2>&1 && command -v qemu-img >/dev/null 2>&1 &&
+      [[ -n "${LIBGUESTFS_PATH:-}" ]] && return 0
+    msg_info "Preparing libguestfs from nixpkgs (virt-customize)"
+    if _vm_nix_libguestfs; then
+      msg_ok "Prepared libguestfs from nixpkgs"
+      return 0
+    fi
+    msg_warn "Could not build libguestfs from nixpkgs - add guestfs-tools, qemu and libguestfs-appliance to the system"
+    return 1
+  fi
+
   command -v virt-customize >/dev/null 2>&1 && return 0
 
   local -a cmd=()
@@ -1514,6 +1552,11 @@ _vm_root_fs() {
 vm_expand_image() {
   local src="${1:?image}" size="${2:?size}" part out before after
 
+  # Resizing comes before vm_prepare_cloud_image, which is where libguestfs
+  # used to be installed - so on a fresh host the first image never grew.
+  if ! command -v virt-resize >/dev/null 2>&1; then
+    vm_ensure_virt_customize || true
+  fi
   if ! command -v virt-resize >/dev/null 2>&1; then
     msg_warn "virt-resize is not available; the guest filesystem keeps its original size"
     return 1
@@ -1746,7 +1789,7 @@ _vm_import_local_image() {
 
   magic=$(head -c 3 "$file" 2>/dev/null | tr -d '\0')
   if [[ "$magic" != "QFI" ]]; then
-    command -v qemu-img >/dev/null 2>&1 || {
+    vm_ensure_qemu_img || {
       msg_error "${file} is not qcow2 and qemu-img is not installed to convert it"
       return 1
     }
